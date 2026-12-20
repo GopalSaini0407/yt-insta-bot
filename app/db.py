@@ -13,12 +13,20 @@ def _is_postgres(database_url: str) -> bool:
 
 
 def _sqlite_path(database_url: str) -> str:
-    raw = database_url.strip()
+    raw = (database_url or "").strip()
+    if not raw:
+        return "data/pipeline.db"
     if raw.startswith("sqlite:///"):
-        return raw[len("sqlite:///") :]
-    if raw.startswith("sqlite://"):
-        return raw[len("sqlite://") :]
-    return raw
+        path = raw[len("sqlite:///") :]
+    elif raw.startswith("sqlite://"):
+        path = raw[len("sqlite://") :]
+    else:
+        path = raw
+
+    path = path.strip()
+    if not path or path in {".", "./"}:
+        return "data/pipeline.db"
+    return path
 
 
 class StateDB:
@@ -29,11 +37,23 @@ class StateDB:
         self.is_pg = _is_postgres(database_url)
         if not self.is_pg:
             db_file = Path(_sqlite_path(database_url))
-            db_file.parent.mkdir(parents=True, exist_ok=True)
+            if db_file.exists() and db_file.is_dir():
+                db_file = db_file / "pipeline.db"
+            try:
+                db_file.parent.mkdir(parents=True, exist_ok=True)
+            except PermissionError:
+                db_file = Path("/tmp/pipeline.db")
+                db_file.parent.mkdir(parents=True, exist_ok=True)
             self.sqlite_file = str(db_file)
 
     def _connect_sqlite(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.sqlite_file)
+        try:
+            conn = sqlite3.connect(self.sqlite_file)
+        except sqlite3.OperationalError:
+            fallback = Path("/tmp/pipeline.db")
+            fallback.parent.mkdir(parents=True, exist_ok=True)
+            self.sqlite_file = str(fallback)
+            conn = sqlite3.connect(self.sqlite_file)
         conn.row_factory = sqlite3.Row
         return conn
 
