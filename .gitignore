@@ -1,0 +1,14 @@
+.venv/
+.env
+work/
+*.mp4
+*.wav
+__pycache__/
+*.pyc
+*.bak
+*.bak_*
+bot_state.db
+client_secret.json
+*token*.json
+tmp_test_1/
+work/

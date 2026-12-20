@@ -1,0 +1,46 @@
+yt-insta-bot/
+├── .env.example
+├── .env
+├── requirements.txt
+├── config/
+│   ├── channels.json
+│   ├── moods.json
+│   └── voices.json
+├── assets/
+│   ├── fonts/
+│   │   └── NotoSansDevanagari-Bold.ttf
+│   ├── music/
+│   │   ├── documentary/
+│   │   ├── news/
+│   │   ├── romantic/
+│   │   ├── horror/
+│   │   └── general/
+│   ├── sfx/
+│   │   ├── whoosh.mp3
+│   │   ├── chime.mp3
+│   │   └── pop.mp3
+│   └── fallbacks/
+│       ├── fallback_9x16.png
+│       └── fallback_16x9.png
+├── app/
+│   ├── __init__.py
+│   ├── error_handler.py
+│   ├── models.py
+│   ├── config_loader.py
+│   ├── prompt_parser.py
+│   ├── db.py
+│   ├── script_gen.py
+│   ├── tts_engine.py
+│   ├── media_fetcher.py
+│   ├── video_editor.py
+│   ├── publisher_yt.py
+│   ├── publisher_ig.py
+│   ├── notifier.py
+│   └── pipeline.py
+├── bot/
+│   ├── __init__.py
+│   ├── telegram_handler.py
+│   └── webhook_app.py
+└── .github/
+    └── workflows/
+        └── run_pipeline.yml

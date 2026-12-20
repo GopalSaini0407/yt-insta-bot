@@ -1,0 +1,51 @@
+name: Run Video Pipeline
+
+on:
+  repository_dispatch:
+    types: [run-video-pipeline]
+  workflow_dispatch:
+    inputs:
+      job_id:
+        description: "Job ID"
+        required: true
+        default: "manual_job_1"
+      prompt:
+        description: "Video prompt"
+        required: true
+        default: "ch1 documentary hindi female short test topic"
+
+jobs:
+  produce-and-upload:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install FFmpeg and fonts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core
+
+      - name: Install Python dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Run pipeline
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          ALLOWED_TELEGRAM_USER_IDS: ${{ secrets.ALLOWED_TELEGRAM_USER_IDS }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          PEXELS_API_KEY: ${{ secrets.PEXELS_API_KEY }}
+          PIXABAY_API_KEY: ${{ secrets.PIXABAY_API_KEY }}
+          DATABASE_URL: ${{ secrets.DATABASE_URL }}
+          INSTAGRAM_GRAPH_VERSION: ${{ secrets.INSTAGRAM_GRAPH_VERSION }}
+        run: |
+          JOB_ID="${{ github.event.client_payload.job_id || inputs.job_id }}"
+          PROMPT="${{ github.event.client_payload.prompt || inputs.prompt }}"
+          python -c "import asyncio; from app.pipeline import run_pipeline; asyncio.run(run_pipeline('${PROMPT}', job_id='${JOB_ID}', dry_run_publish=False))"

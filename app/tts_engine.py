@@ -1,0 +1,279 @@
+import asyncio
+import json
+import subprocess
+import wave
+from dataclasses import dataclass
+from pathlib import Path
+
+import edge_tts
+
+from app.config_loader import AppConfig
+from app.error_handler import StageError
+from app.models import JobRequest, ScriptPayload
+
+
+@dataclass
+class TTSResult:
+    audio_path: Path
+    srt_path: Path
+    duration_sec: float
+
+
+def _has_devanagari(text: str) -> bool:
+    return any("\u0900" <= ch <= "\u097f" for ch in (text or ""))
+
+
+def _resolve_line_lang(job_lang: str, text: str) -> str:
+    low = (job_lang or "").strip().lower()
+    if low in {"hi", "hindi", "hin"} or _has_devanagari(text):
+        return "hi"
+    return job_lang or "en"
+
+
+def _pick_voice(config: AppConfig, lang: str, gender: str, speaker_idx: int) -> str:
+    langs = config.voices.get("languages", {})
+    lang_pool = langs.get(lang) or langs.get("hi") or {}
+    gender_voices = lang_pool.get(gender) or lang_pool.get("female") or lang_pool.get("male") or []
+    if not gender_voices:
+        return "hi-IN-SwaraNeural"
+    return gender_voices[speaker_idx % len(gender_voices)]
+
+
+def _format_srt_time(seconds: float) -> str:
+    ms_total = max(0, int(round(seconds * 1000)))
+    hours = ms_total // 3_600_000
+    rem = ms_total % 3_600_000
+    minutes = rem // 60_000
+    rem = rem % 60_000
+    secs = rem // 1000
+    millis = rem % 1000
+    return f"{hours:02d}:{minutes:02d}:{secs:02d},{millis:03d}"
+
+
+def _write_silence_wav(wav_path: Path, duration_sec: float, sample_rate: int = 24000) -> None:
+    frames = max(1, int(round(duration_sec * sample_rate)))
+    with wave.open(str(wav_path), "wb") as wf:
+        wf.setnchannels(1)
+        wf.setsampwidth(2)
+        wf.setframerate(sample_rate)
+        wf.writeframes(b"\x00\x00" * frames)
+
+
+def _probe_duration_sec(media_path: Path) -> float:
+    cmd = [
+        "ffprobe",
+        "-v",
+        "error",
+        "-show_entries",
+        "format=duration",
+        "-of",
+        "json",
+        str(media_path),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+    data = json.loads(res.stdout or "{}")
+    return float(data.get("format", {}).get("duration") or 0.0)
+
+
+import re as _re
+
+def _clean_tts_text(raw: str) -> str:
+    cleaned = (raw or '').strip()
+    cleaned = cleaned.replace('\u0964', '. ').replace('\u0965', '. ')
+    cleaned = _re.sub(r'[\r\n\t]+', ' ', cleaned)
+    cleaned = _re.sub(r'[^\u0900-\u097fA-Za-z0-9\s.,!?;:\'\-]', '', cleaned)
+    cleaned = _re.sub(r'\s+', ' ', cleaned).strip()
+    return cleaned
+
+
+async def _synth_line_mp3(text: str, voice: str, rate: str, pitch: str, out_mp3: Path, retries: int = 2) -> None:
+    prepared = _clean_tts_text(text) or text.strip()
+    text_candidates = [prepared]
+    if len(prepared) > 110:
+        parts = [s.strip() for s in _re.split(r"(?<=[.!?])\s+", prepared) if s.strip()]
+        if len(parts) > 1:
+            text_candidates.extend(parts)
+
+    style_candidates = [(rate, pitch)]
+    if (rate, pitch) != ("+0%", "+0Hz"):
+        style_candidates.append(("+0%", "+0Hz"))
+
+    last_err: Exception | None = None
+    for r_val, p_val in style_candidates:
+        for cand in text_candidates:
+            for attempt in range(1, retries + 1):
+                try:
+                    if out_mp3.exists():
+                        out_mp3.unlink()
+                    comm = edge_tts.Communicate(text=cand, voice=voice, rate=r_val, pitch=p_val)
+                    await comm.save(str(out_mp3))
+                    if out_mp3.exists() and out_mp3.stat().st_size > 0:
+                        return
+                    raise RuntimeError("Empty audio file produced by edge_tts.")
+                except Exception as exc:
+                    last_err = exc
+                    if attempt < retries:
+                        await asyncio.sleep(1.2 * attempt)
+    assert last_err is not None
+    raise last_err
+
+
+async def synthesize_voiceover(job: JobRequest, script: ScriptPayload, config: AppConfig, work_dir: Path) -> TTSResult:
+    try:
+        work_dir.mkdir(parents=True, exist_ok=True)
+        mood_cfg = config.get_mood(job.mood)
+        rate = str(mood_cfg.get("tts_rate", "+0%"))
+        pitch = str(mood_cfg.get("tts_pitch", "+0Hz"))
+        gap_sec = float(config.voices.get("turn_gap_ms", 250)) / 1000.0
+
+        gap_wav = work_dir / "gap_250ms.wav"
+        _write_silence_wav(gap_wav, gap_sec)
+
+        speaker_map: dict[str, int] = {}
+        segment_wavs: list[Path] = []
+        srt_entries: list[tuple[float, float, str]] = []
+        cursor_sec = 0.0
+        line_counter = 0
+
+        for scene in script.scenes:
+            for seg in scene.lines:
+                line_counter += 1
+                if job.multispeaker:
+                    if seg.speaker not in speaker_map:
+                        speaker_map[seg.speaker] = len(speaker_map)
+                    voice_idx = speaker_map[seg.speaker]
+                    voice = _pick_voice(config, _resolve_line_lang(job.language, seg.text), seg.gender, voice_idx)
+                else:
+                    voice = _pick_voice(config, _resolve_line_lang(job.language, seg.text), job.voice_gender, 0)
+
+                raw_mp3 = work_dir / f"line_{line_counter:03d}.mp3"
+                norm_wav = work_dir / f"line_{line_counter:03d}_norm.wav"
+
+                if line_counter > 1:
+                    await asyncio.sleep(0.25)
+                try:
+                    await _synth_line_mp3(seg.text, voice=voice, rate=rate, pitch=pitch, out_mp3=raw_mp3)
+                except Exception as exc:
+                    print(f'[TTS] primary failed for line_{line_counter:03d} ({voice}): {exc}')
+                    clean_line = _clean_tts_text(seg.text) or seg.text.strip()
+                    synthesized = False
+                    alt_voices = [v for v in ('hi-IN-MadhurNeural', 'hi-IN-SwaraNeural') if v != voice]
+                    for alt_voice in alt_voices:
+                        for delay in (0.8, 1.8):
+                            try:
+                                if raw_mp3.exists():
+                                    raw_mp3.unlink()
+                                comm = edge_tts.Communicate(text=clean_line, voice=alt_voice, rate='+0%', pitch='+0Hz')
+                                await comm.save(str(raw_mp3))
+                                if raw_mp3.exists() and raw_mp3.stat().st_size > 512:
+                                    synthesized = True
+                                    print(f'[TTS] alt voice succeeded for line_{line_counter:03d}: {alt_voice}')
+                                    break
+                            except Exception as alt_exc:
+                                print(f'[TTS] alt voice {alt_voice} failed for line_{line_counter:03d}: {alt_exc}')
+                                await asyncio.sleep(delay)
+                        if synthesized:
+                            break
+                    if not synthesized:
+                        fallback_wav = raw_mp3.with_suffix('.fallback.wav')
+                        wav_q = str(fallback_wav.resolve()).replace("'", "''")
+                        txt_q = clean_line.replace("'", "''")
+                        ps_cmd = (
+                            "Add-Type -AssemblyName System.Speech; "
+                            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+                            "$hi = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'hi*' } | Select-Object -First 1; "
+                            "if (-not $hi) { exit 2 }; "
+                            "$s.SelectVoice($hi.VoiceInfo.Name); "
+                            "$s.SetOutputToWaveFile('" + wav_q + "'); "
+                            "$s.Speak('" + txt_q + "'); "
+                            "$s.Dispose()"
+                        )
+                        try:
+                            res = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                            if res.returncode == 2:
+                                print(f'[TTS] SAPI skipped for line_{line_counter:03d}: no hi-IN voice installed')
+                            if fallback_wav.exists() and fallback_wav.stat().st_size > 1024:
+                                subprocess.run(['ffmpeg', '-y', '-i', str(fallback_wav), '-c:a', 'libmp3lame', '-q:a', '4', str(raw_mp3)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+                                if raw_mp3.exists() and raw_mp3.stat().st_size > 512:
+                                    synthesized = True
+                        except Exception as sapi_exc:
+                            print(f'[TTS] SAPI fallback failed for line_{line_counter:03d}: {sapi_exc}')
+                        finally:
+                            fallback_wav.unlink(missing_ok=True)
+                    if not synthesized:
+                        raw_mp3.unlink(missing_ok=True)
+                        print(f'[TTS] SKIPPED line_{line_counter:03d} (no valid audio)')
+                        continue
+
+                # Normalize each line to mono 24kHz PCM WAV with loudnorm
+                subprocess.run(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-i",
+                        str(raw_mp3),
+                        "-af",
+                        "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=24000",
+                        "-ac",
+                        "1",
+                        "-c:a",
+                        "pcm_s16le",
+                        str(norm_wav),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    check=True,
+                )
+
+                dur = _probe_duration_sec(norm_wav)
+                start_t = cursor_sec
+                end_t = cursor_sec + dur
+                caption_text = f"[{seg.speaker}] {seg.text}" if job.multispeaker else seg.text
+                srt_entries.append((start_t, end_t, caption_text))
+
+                segment_wavs.append(norm_wav)
+                cursor_sec = end_t
+
+                if job.multispeaker and gap_sec > 0:
+                    segment_wavs.append(gap_wav)
+                    cursor_sec += gap_sec
+
+        if not segment_wavs:
+            raise ValueError("No spoken dialogue lines found in script.")
+
+        concat_list = work_dir / "audio_concat.txt"
+        concat_lines = [f"file '{p.resolve().as_posix()}'" for p in segment_wavs]
+        concat_list.write_text("\n".join(concat_lines), encoding="utf-8")
+
+        final_audio = work_dir / "voiceover.mp3"
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(concat_list),
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "192k",
+                str(final_audio),
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+
+        srt_path = work_dir / "captions.srt"
+        srt_blocks: list[str] = []
+        for idx, (s_t, e_t, c_txt) in enumerate(srt_entries, start=1):
+            srt_blocks.append(f"{idx}\n{_format_srt_time(s_t)} --> {_format_srt_time(e_t)}\n{c_txt}\n")
+        srt_path.write_text("\n".join(srt_blocks), encoding="utf-8")
+
+        total_dur = _probe_duration_sec(final_audio)
+        return TTSResult(audio_path=final_audio, srt_path=srt_path, duration_sec=total_dur)
+    except Exception as exc:
+        raise StageError("tts_gen", f"TTS synthesis failed: {exc}", cause=exc) from exc

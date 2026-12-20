@@ -1,0 +1,44 @@
+{
+  "moods": {
+    "horror": {
+      "tts_rate": "-12%",
+      "tts_pitch": "-8Hz",
+      "music_folder": "horror",
+      "music_volume": 0.14,
+      "motion": "slow_zoom",
+      "part_seconds": 50
+    },
+    "news": {
+      "tts_rate": "+10%",
+      "tts_pitch": "+0Hz",
+      "music_folder": "news",
+      "music_volume": 0.10,
+      "motion": "subtle_pan",
+      "part_seconds": 45
+    },
+    "romantic": {
+      "tts_rate": "-6%",
+      "tts_pitch": "+2Hz",
+      "music_folder": "romantic",
+      "music_volume": 0.16,
+      "motion": "slow_zoom",
+      "part_seconds": 50
+    },
+    "documentary": {
+      "tts_rate": "-4%",
+      "tts_pitch": "-2Hz",
+      "music_folder": "documentary",
+      "music_volume": 0.13,
+      "motion": "ken_burns",
+      "part_seconds": 55
+    },
+    "normal": {
+      "tts_rate": "+0%",
+      "tts_pitch": "+0Hz",
+      "music_folder": "general",
+      "music_volume": 0.12,
+      "motion": "ken_burns",
+      "part_seconds": 55
+    }
+  }
+}

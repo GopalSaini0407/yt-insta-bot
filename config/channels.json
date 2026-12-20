@@ -1,0 +1,104 @@
+{
+  "channels": [
+    {
+      "id": "ch1",
+      "name": "Match Manch",
+      "default_language": "hi",
+      "default_format": "short",
+      "default_mood": "documentary",
+      "part_seconds": 55,
+      "youtube": {
+        "enabled": false,
+        "channel_id": "YT_CHANNEL_1_ID",
+        "token_env": "YT_TOKEN_CH1",
+        "privacy_status": "private"
+      },
+      "instagram": {
+        "enabled": false,
+        "ig_user_id": "17841458343727540",
+        "token_env": "IG_ACCESS_TOKEN",
+        "publish_mode": "private_or_draft"
+      }
+    },
+    {
+      "id": "ch2",
+      "name": "Channel 2",
+      "default_language": "hi",
+      "default_format": "short",
+      "default_mood": "horror",
+      "part_seconds": 50,
+      "youtube": {
+        "enabled": true,
+        "channel_id": "YT_CHANNEL_2_ID",
+        "token_env": "YT_TOKEN_CH2",
+        "privacy_status": "private"
+      },
+      "instagram": {
+        "enabled": true,
+        "ig_user_id": "IG_USER_2_ID",
+        "token_env": "IG_TOKEN_CH2",
+        "publish_mode": "private_or_draft"
+      }
+    },
+    {
+      "id": "ch3",
+      "name": "Channel 3",
+      "default_language": "hi",
+      "default_format": "long",
+      "default_mood": "news",
+      "part_seconds": 60,
+      "youtube": {
+        "enabled": true,
+        "channel_id": "YT_CHANNEL_3_ID",
+        "token_env": "YT_TOKEN_CH3",
+        "privacy_status": "private"
+      },
+      "instagram": {
+        "enabled": true,
+        "ig_user_id": "IG_USER_3_ID",
+        "token_env": "IG_TOKEN_CH3",
+        "publish_mode": "private_or_draft"
+      }
+    },
+    {
+      "id": "ch4",
+      "name": "Channel 4",
+      "default_language": "hi",
+      "default_format": "short",
+      "default_mood": "romantic",
+      "part_seconds": 45,
+      "youtube": {
+        "enabled": true,
+        "channel_id": "YT_CHANNEL_4_ID",
+        "token_env": "YT_TOKEN_CH4",
+        "privacy_status": "private"
+      },
+      "instagram": {
+        "enabled": true,
+        "ig_user_id": "IG_USER_4_ID",
+        "token_env": "IG_TOKEN_CH4",
+        "publish_mode": "private_or_draft"
+      }
+    },
+    {
+      "id": "ch5",
+      "name": "Channel 5",
+      "default_language": "en",
+      "default_format": "long",
+      "default_mood": "normal",
+      "part_seconds": 60,
+      "youtube": {
+        "enabled": true,
+        "channel_id": "YT_CHANNEL_5_ID",
+        "token_env": "YT_TOKEN_CH5",
+        "privacy_status": "private"
+      },
+      "instagram": {
+        "enabled": true,
+        "ig_user_id": "IG_USER_5_ID",
+        "token_env": "IG_TOKEN_CH5",
+        "publish_mode": "private_or_draft"
+      }
+    }
+  ]
+}

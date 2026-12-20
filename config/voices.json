@@ -1,0 +1,31 @@
+{
+  "turn_gap_ms": 250,
+  "languages": {
+    "hi": {
+      "male": [
+        "hi-IN-MadhurNeural"
+      ],
+      "female": [
+        "hi-IN-SwaraNeural"
+      ],
+      "neutral": [
+        "hi-IN-SwaraNeural",
+        "hi-IN-MadhurNeural"
+      ]
+    },
+    "en": {
+      "male": [
+        "en-US-GuyNeural",
+        "en-GB-RyanNeural"
+      ],
+      "female": [
+        "en-US-JennyNeural",
+        "en-GB-SoniaNeural"
+      ],
+      "neutral": [
+        "en-US-AriaNeural",
+        "en-US-GuyNeural"
+      ]
+    }
+  }
+}
