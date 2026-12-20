@@ -1,6 +1,9 @@
 import asyncio
 import json
+import re as _re
+import shutil
 import subprocess
+import sys
 import wave
 from dataclasses import dataclass
 from pathlib import Path
@@ -75,14 +78,12 @@ def _probe_duration_sec(media_path: Path) -> float:
     return float(data.get("format", {}).get("duration") or 0.0)
 
 
-import re as _re
-
 def _clean_tts_text(raw: str) -> str:
-    cleaned = (raw or '').strip()
-    cleaned = cleaned.replace('\u0964', '. ').replace('\u0965', '. ')
-    cleaned = _re.sub(r'[\r\n\t]+', ' ', cleaned)
-    cleaned = _re.sub(r'[^\u0900-\u097fA-Za-z0-9\s.,!?;:\'\-]', '', cleaned)
-    cleaned = _re.sub(r'\s+', ' ', cleaned).strip()
+    cleaned = (raw or "").strip()
+    cleaned = cleaned.replace("\u0964", ". ").replace("\u0965", ". ")
+    cleaned = _re.sub(r"[\r\n\t]+", " ", cleaned)
+    cleaned = _re.sub(r"[^\u0900-\u097fA-Za-z0-9\s.,!?;:'\-]", "", cleaned)
+    cleaned = _re.sub(r"\s+", " ", cleaned).strip()
     return cleaned
 
 
@@ -118,6 +119,86 @@ async def _synth_line_mp3(text: str, voice: str, rate: str, pitch: str, out_mp3:
     raise last_err
 
 
+def _try_gtts_mp3(text: str, lang: str, out_mp3: Path) -> bool:
+    try:
+        from gtts import gTTS  # type: ignore
+
+        if out_mp3.exists():
+            out_mp3.unlink()
+        gTTS(text=text, lang="hi" if lang == "hi" else "en").save(str(out_mp3))
+        return out_mp3.exists() and out_mp3.stat().st_size > 512
+    except Exception:
+        return False
+
+
+def _try_espeak_mp3(text: str, lang: str, out_mp3: Path) -> bool:
+    espeak_bin = shutil.which("espeak-ng") or shutil.which("espeak")
+    if not espeak_bin:
+        return False
+    fallback_wav = out_mp3.with_suffix(".espeak.wav")
+    voice = "hi" if lang == "hi" else "en-us"
+    try:
+        subprocess.run(
+            [espeak_bin, "-v", voice, "-w", str(fallback_wav), text],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if fallback_wav.exists() and fallback_wav.stat().st_size > 512:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(fallback_wav), "-c:a", "libmp3lame", "-q:a", "4", str(out_mp3)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return out_mp3.exists() and out_mp3.stat().st_size > 512
+    except Exception:
+        return False
+    finally:
+        fallback_wav.unlink(missing_ok=True)
+    return False
+
+
+def _try_windows_sapi_mp3(text: str, out_mp3: Path) -> bool:
+    if sys.platform != "win32" or not shutil.which("powershell"):
+        return False
+    fallback_wav = out_mp3.with_suffix(".fallback.wav")
+    wav_q = str(fallback_wav.resolve()).replace("'", "''")
+    txt_q = text.replace("'", "''")
+    ps_cmd = (
+        "Add-Type -AssemblyName System.Speech; "
+        "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
+        "$hi = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'hi*' } | Select-Object -First 1; "
+        "if (-not $hi) { exit 2 }; "
+        "$s.SelectVoice($hi.VoiceInfo.Name); "
+        "$s.SetOutputToWaveFile('" + wav_q + "'); "
+        "$s.Speak('" + txt_q + "'); "
+        "$s.Dispose()"
+    )
+    try:
+        res = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", ps_cmd],
+            check=False,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        if res.returncode == 2:
+            return False
+        if fallback_wav.exists() and fallback_wav.stat().st_size > 1024:
+            subprocess.run(
+                ["ffmpeg", "-y", "-i", str(fallback_wav), "-c:a", "libmp3lame", "-q:a", "4", str(out_mp3)],
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            return out_mp3.exists() and out_mp3.stat().st_size > 512
+    except Exception:
+        return False
+    finally:
+        fallback_wav.unlink(missing_ok=True)
+    return False
+
+
 async def synthesize_voiceover(job: JobRequest, script: ScriptPayload, config: AppConfig, work_dir: Path) -> TTSResult:
     try:
         work_dir.mkdir(parents=True, exist_ok=True)
@@ -138,92 +219,86 @@ async def synthesize_voiceover(job: JobRequest, script: ScriptPayload, config: A
         for scene in script.scenes:
             for seg in scene.lines:
                 line_counter += 1
+                line_lang = _resolve_line_lang(job.language, seg.text)
                 if job.multispeaker:
                     if seg.speaker not in speaker_map:
                         speaker_map[seg.speaker] = len(speaker_map)
                     voice_idx = speaker_map[seg.speaker]
-                    voice = _pick_voice(config, _resolve_line_lang(job.language, seg.text), seg.gender, voice_idx)
+                    voice = _pick_voice(config, line_lang, seg.gender, voice_idx)
                 else:
-                    voice = _pick_voice(config, _resolve_line_lang(job.language, seg.text), job.voice_gender, 0)
+                    voice = _pick_voice(config, line_lang, job.voice_gender, 0)
 
                 raw_mp3 = work_dir / f"line_{line_counter:03d}.mp3"
                 norm_wav = work_dir / f"line_{line_counter:03d}_norm.wav"
 
                 if line_counter > 1:
                     await asyncio.sleep(0.25)
+
+                clean_line = _clean_tts_text(seg.text) or seg.text.strip()
+                synthesized = False
+
                 try:
                     await _synth_line_mp3(seg.text, voice=voice, rate=rate, pitch=pitch, out_mp3=raw_mp3)
+                    synthesized = raw_mp3.exists() and raw_mp3.stat().st_size > 512
                 except Exception as exc:
-                    print(f'[TTS] primary failed for line_{line_counter:03d} ({voice}): {exc}')
-                    clean_line = _clean_tts_text(seg.text) or seg.text.strip()
-                    synthesized = False
-                    alt_voices = [v for v in ('hi-IN-MadhurNeural', 'hi-IN-SwaraNeural') if v != voice]
+                    print(f"[TTS] primary failed for line_{line_counter:03d} ({voice}): {exc}")
+                    alt_voices = [v for v in ("hi-IN-MadhurNeural", "hi-IN-SwaraNeural") if v != voice]
                     for alt_voice in alt_voices:
                         for delay in (0.8, 1.8):
                             try:
                                 if raw_mp3.exists():
                                     raw_mp3.unlink()
-                                comm = edge_tts.Communicate(text=clean_line, voice=alt_voice, rate='+0%', pitch='+0Hz')
+                                comm = edge_tts.Communicate(text=clean_line, voice=alt_voice, rate="+0%", pitch="+0Hz")
                                 await comm.save(str(raw_mp3))
                                 if raw_mp3.exists() and raw_mp3.stat().st_size > 512:
                                     synthesized = True
-                                    print(f'[TTS] alt voice succeeded for line_{line_counter:03d}: {alt_voice}')
+                                    print(f"[TTS] alt voice succeeded for line_{line_counter:03d}: {alt_voice}")
                                     break
                             except Exception as alt_exc:
-                                print(f'[TTS] alt voice {alt_voice} failed for line_{line_counter:03d}: {alt_exc}')
+                                print(f"[TTS] alt voice {alt_voice} failed for line_{line_counter:03d}: {alt_exc}")
                                 await asyncio.sleep(delay)
                         if synthesized:
                             break
-                    if not synthesized:
-                        fallback_wav = raw_mp3.with_suffix('.fallback.wav')
-                        wav_q = str(fallback_wav.resolve()).replace("'", "''")
-                        txt_q = clean_line.replace("'", "''")
-                        ps_cmd = (
-                            "Add-Type -AssemblyName System.Speech; "
-                            "$s = New-Object System.Speech.Synthesis.SpeechSynthesizer; "
-                            "$hi = $s.GetInstalledVoices() | Where-Object { $_.VoiceInfo.Culture.Name -like 'hi*' } | Select-Object -First 1; "
-                            "if (-not $hi) { exit 2 }; "
-                            "$s.SelectVoice($hi.VoiceInfo.Name); "
-                            "$s.SetOutputToWaveFile('" + wav_q + "'); "
-                            "$s.Speak('" + txt_q + "'); "
-                            "$s.Dispose()"
-                        )
-                        try:
-                            res = subprocess.run(['powershell', '-NoProfile', '-Command', ps_cmd], check=False, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                            if res.returncode == 2:
-                                print(f'[TTS] SAPI skipped for line_{line_counter:03d}: no hi-IN voice installed')
-                            if fallback_wav.exists() and fallback_wav.stat().st_size > 1024:
-                                subprocess.run(['ffmpeg', '-y', '-i', str(fallback_wav), '-c:a', 'libmp3lame', '-q:a', '4', str(raw_mp3)], check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-                                if raw_mp3.exists() and raw_mp3.stat().st_size > 512:
-                                    synthesized = True
-                        except Exception as sapi_exc:
-                            print(f'[TTS] SAPI fallback failed for line_{line_counter:03d}: {sapi_exc}')
-                        finally:
-                            fallback_wav.unlink(missing_ok=True)
-                    if not synthesized:
-                        raw_mp3.unlink(missing_ok=True)
-                        print(f'[TTS] SKIPPED line_{line_counter:03d} (no valid audio)')
-                        continue
 
-                # Normalize each line to mono 24kHz PCM WAV with loudnorm
-                subprocess.run(
-                    [
-                        "ffmpeg",
-                        "-y",
-                        "-i",
-                        str(raw_mp3),
-                        "-af",
-                        "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=24000",
-                        "-ac",
-                        "1",
-                        "-c:a",
-                        "pcm_s16le",
-                        str(norm_wav),
-                    ],
-                    capture_output=True,
-                    text=True,
-                    check=True,
-                )
+                if not synthesized:
+                    synthesized = _try_gtts_mp3(clean_line, line_lang, raw_mp3)
+                    if synthesized:
+                        print(f"[TTS] gTTS fallback succeeded for line_{line_counter:03d}")
+
+                if not synthesized:
+                    synthesized = _try_espeak_mp3(clean_line, line_lang, raw_mp3)
+                    if synthesized:
+                        print(f"[TTS] espeak fallback succeeded for line_{line_counter:03d}")
+
+                if not synthesized:
+                    synthesized = _try_windows_sapi_mp3(clean_line, raw_mp3)
+                    if synthesized:
+                        print(f"[TTS] SAPI fallback succeeded for line_{line_counter:03d}")
+
+                if not synthesized:
+                    raw_mp3.unlink(missing_ok=True)
+                    est_dur = max(2.0, min(12.0, len(clean_line.split()) * 0.45))
+                    _write_silence_wav(norm_wav, est_dur)
+                    print(f"[TTS] fallback silence used for line_{line_counter:03d} ({est_dur:.1f}s)")
+                else:
+                    subprocess.run(
+                        [
+                            "ffmpeg",
+                            "-y",
+                            "-i",
+                            str(raw_mp3),
+                            "-af",
+                            "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=24000",
+                            "-ac",
+                            "1",
+                            "-c:a",
+                            "pcm_s16le",
+                            str(norm_wav),
+                        ],
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    )
 
                 dur = _probe_duration_sec(norm_wav)
                 start_t = cursor_sec
