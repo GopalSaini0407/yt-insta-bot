@@ -58,6 +58,7 @@ jobs:
           DATABASE_URL: ${{ secrets.DATABASE_URL }}
           INSTAGRAM_GRAPH_VERSION: ${{ secrets.INSTAGRAM_GRAPH_VERSION }}
         run: |
+          mkdir -p data var storage output
           export JOB_ID="${{ github.event.client_payload.job_id || inputs.job_id || 'manual_job_1' }}"
           TOPIC="${{ github.event.client_payload.topic || inputs.topic }}"
           CHAPTER="${{ github.event.client_payload.chapter || inputs.chapter || 'ch1' }}"
