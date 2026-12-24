@@ -21,6 +21,11 @@ from app.video_editor import render_videos
 
 
 def _pending_store_path(cfg: AppConfig) -> Path:
+    env_path = (os.getenv("PENDING_REVIEWS_PATH") or "").strip()
+    if env_path:
+        p = Path(env_path)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        return p
     p = cfg.root_dir / "work" / "pending_reviews.json"
     p.parent.mkdir(parents=True, exist_ok=True)
     return p
@@ -48,6 +53,14 @@ def pop_pending_review(cfg: AppConfig, job_id: str) -> dict[str, Any] | None:
     record = store.pop(job_id, None)
     _pending_store_path(cfg).write_text(json.dumps(store, ensure_ascii=False, indent=2), encoding="utf-8")
     return record
+
+
+def _extract_raw_prompt(job: JobRequest, fallback: str = "") -> str:
+    for attr in ("raw_prompt", "prompt", "raw_text", "text", "topic"):
+        val = getattr(job, attr, None)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return fallback
 
 
 def _resolve_ig_video_url(part: PartClip, project_root: Path) -> str | None:
@@ -110,6 +123,7 @@ async def _render_preview_assets(
     db: StateDB,
     work_dir: Path,
     attempt: int = 1,
+    raw_prompt: str = "",
 ) -> tuple[ScriptPayload, list[PartClip]]:
     script = await asyncio.to_thread(generate_script, job, cfg)
     tts = await synthesize_voiceover(job, script, cfg, work_dir)
@@ -118,7 +132,7 @@ async def _render_preview_assets(
 
     record = {
         "job_id": job.job_id,
-        "raw_prompt": job.raw_prompt,
+        "raw_prompt": _extract_raw_prompt(job, fallback=raw_prompt),
         "channel_id": job.channel_id,
         "topic": job.topic,
         "format": job.format,
@@ -172,7 +186,14 @@ async def run_pipeline(
             raise StageError("db_create_job", f"Duplicate job_id '{job.job_id}' already in progress.")
 
         current_stage = "preview_render"
-        script, parts = await _render_preview_assets(job, cfg, db, work_dir, attempt=1)
+        script, parts = await _render_preview_assets(
+            job,
+            cfg,
+            db,
+            work_dir,
+            attempt=1,
+            raw_prompt=raw_prompt,
+        )
 
         if require_preview and not dry_run_publish:
             current_stage = "send_preview"
@@ -213,7 +234,8 @@ async def publish_approved_job(
     if not record:
         raise RuntimeError(f"Pending review not found for job_id '{job_id}'.")
 
-    job = parse_job_request(record["raw_prompt"], cfg, job_id=job_id)
+    prompt_src = record.get("raw_prompt") or record.get("topic") or ""
+    job = parse_job_request(prompt_src, cfg, job_id=job_id)
     job.channel_id = record.get("channel_id", job.channel_id)
     job.topic = record.get("topic", job.topic)
     job.format = record.get("format", job.format)
@@ -311,7 +333,8 @@ async def regenerate_preview_job(
         shutil.rmtree(work_dir, ignore_errors=True)
     work_dir.mkdir(parents=True, exist_ok=True)
 
-    job = parse_job_request(record["raw_prompt"], cfg, job_id=job_id)
+    prompt_src = record.get("raw_prompt") or record.get("topic") or ""
+    job = parse_job_request(prompt_src, cfg, job_id=job_id)
     job.channel_id = record.get("channel_id", job.channel_id)
     job.topic = record.get("topic", job.topic)
     job.format = record.get("format", job.format)
@@ -321,7 +344,14 @@ async def regenerate_preview_job(
     job.multispeaker = bool(record.get("multispeaker", job.multispeaker))
 
     next_attempt = int(record.get("attempt", 1)) + 1
-    script, parts = await _render_preview_assets(job, cfg, db, work_dir, attempt=next_attempt)
+    script, parts = await _render_preview_assets(
+        job,
+        cfg,
+        db,
+        work_dir,
+        attempt=next_attempt,
+        raw_prompt=prompt_src,
+    )
 
     targets = [str(chat_id)] if chat_id is not None else None
     await send_telegram_preview(job, script, parts, cfg, attempt=next_attempt, chat_ids=targets)
