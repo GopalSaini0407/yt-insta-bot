@@ -8,13 +8,13 @@
       "default_mood": "documentary",
       "part_seconds": 55,
       "youtube": {
-        "enabled": false,
+        "enabled": true,
         "channel_id": "YT_CHANNEL_1_ID",
         "token_env": "YT_TOKEN_CH1",
-        "privacy_status": "private"
+        "privacy_status": "public"
       },
       "instagram": {
-        "enabled": false,
+        "enabled": true,
         "ig_user_id": "17841458343727540",
         "token_env": "IG_ACCESS_TOKEN",
         "publish_mode": "private_or_draft"
