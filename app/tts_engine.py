@@ -87,13 +87,47 @@ def _clean_tts_text(raw: str) -> str:
     return cleaned
 
 
+def _split_chunks_for_tts(text: str, max_len: int = 180) -> list[str]:
+    text = (text or "").strip()
+    if len(text) <= max_len:
+        return [text] if text else []
+    parts = [p.strip() for p in _re.split(r"(?<=[.!?।])\s+", text) if p.strip()]
+    chunks: list[str] = []
+    cur = ""
+    for p in parts:
+        if len(p) > max_len:
+            words = p.split()
+            w_cur = ""
+            for w in words:
+                cand = f"{w_cur} {w}".strip()
+                if len(cand) <= max_len:
+                    w_cur = cand
+                else:
+                    if w_cur:
+                        chunks.append(w_cur)
+                    w_cur = w
+            if w_cur:
+                p = w_cur
+            else:
+                continue
+        cand = f"{cur} {p}".strip() if cur else p
+        if len(cand) <= max_len:
+            cur = cand
+        else:
+            if cur:
+                chunks.append(cur)
+            cur = p
+    if cur:
+        chunks.append(cur)
+    return chunks
+
+
 async def _synth_line_mp3(text: str, voice: str, rate: str, pitch: str, out_mp3: Path, retries: int = 2) -> None:
     prepared = _clean_tts_text(text) or text.strip()
     text_candidates = [prepared]
-    if len(prepared) > 110:
-        parts = [s.strip() for s in _re.split(r"(?<=[.!?])\s+", prepared) if s.strip()]
-        if len(parts) > 1:
-            text_candidates.extend(parts)
+    chunks = _split_chunks_for_tts(prepared, max_len=110)
+    if len(chunks) > 1:
+        text_candidates.extend(chunks)
 
     style_candidates = [(rate, pitch)]
     if (rate, pitch) != ("+0%", "+0Hz"):
@@ -108,27 +142,95 @@ async def _synth_line_mp3(text: str, voice: str, rate: str, pitch: str, out_mp3:
                         out_mp3.unlink()
                     comm = edge_tts.Communicate(text=cand, voice=voice, rate=r_val, pitch=p_val)
                     await comm.save(str(out_mp3))
-                    if out_mp3.exists() and out_mp3.stat().st_size > 0:
+                    if out_mp3.exists() and out_mp3.stat().st_size > 512:
                         return
                     raise RuntimeError("Empty audio file produced by edge_tts.")
                 except Exception as exc:
                     last_err = exc
                     if attempt < retries:
-                        await asyncio.sleep(1.2 * attempt)
+                        await asyncio.sleep(0.8 * attempt)
     assert last_err is not None
     raise last_err
+
+
+def _concat_mp3_files(mp3_files: list[Path], out_mp3: Path) -> bool:
+    if not mp3_files:
+        return False
+    if len(mp3_files) == 1:
+        shutil.copyfile(mp3_files[0], out_mp3)
+        return out_mp3.exists() and out_mp3.stat().st_size > 512
+
+    list_path = out_mp3.with_suffix(".concat.txt")
+    list_path.write_text("\n".join(f"file '{p.resolve().as_posix()}'" for p in mp3_files), encoding="utf-8")
+    try:
+        subprocess.run(
+            [
+                "ffmpeg",
+                "-y",
+                "-f",
+                "concat",
+                "-safe",
+                "0",
+                "-i",
+                str(list_path),
+                "-c:a",
+                "libmp3lame",
+                "-q:a",
+                "4",
+                str(out_mp3),
+            ],
+            check=True,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        return out_mp3.exists() and out_mp3.stat().st_size > 512
+    except Exception:
+        return False
+    finally:
+        list_path.unlink(missing_ok=True)
 
 
 def _try_gtts_mp3(text: str, lang: str, out_mp3: Path) -> bool:
     try:
         from gtts import gTTS  # type: ignore
+    except Exception as exc:
+        print(f"[TTS] gTTS import failed: {exc}")
+        return False
+
+    g_lang = "hi" if lang == "hi" else "en"
+    chunks = _split_chunks_for_tts(text, max_len=220) or [text]
+    part_files: list[Path] = []
+    last_exc: Exception | None = None
+
+    try:
+        for idx, chunk in enumerate(chunks):
+            part_mp3 = out_mp3.with_name(f"{out_mp3.stem}.gtts_{idx}.mp3")
+            ok = False
+            for kwargs in ({"tld": "co.in"}, {}):
+                try:
+                    if part_mp3.exists():
+                        part_mp3.unlink()
+                    gTTS(text=chunk, lang=g_lang, **kwargs).save(str(part_mp3))
+                    if part_mp3.exists() and part_mp3.stat().st_size > 512:
+                        ok = True
+                        break
+                except Exception as exc:
+                    last_exc = exc
+            if not ok:
+                return False
+            part_files.append(part_mp3)
 
         if out_mp3.exists():
             out_mp3.unlink()
-        gTTS(text=text, lang="hi" if lang == "hi" else "en").save(str(out_mp3))
-        return out_mp3.exists() and out_mp3.stat().st_size > 512
-    except Exception:
+        return _concat_mp3_files(part_files, out_mp3)
+    except Exception as exc:
+        last_exc = exc
         return False
+    finally:
+        for p in part_files:
+            p.unlink(missing_ok=True)
+        if last_exc is not None and not (out_mp3.exists() and out_mp3.stat().st_size > 512):
+            print(f"[TTS] gTTS error: {last_exc}")
 
 
 def _try_espeak_mp3(text: str, lang: str, out_mp3: Path) -> bool:
@@ -244,7 +346,7 @@ async def synthesize_voiceover(job: JobRequest, script: ScriptPayload, config: A
                     print(f"[TTS] primary failed for line_{line_counter:03d} ({voice}): {exc}")
                     alt_voices = [v for v in ("hi-IN-MadhurNeural", "hi-IN-SwaraNeural") if v != voice]
                     for alt_voice in alt_voices:
-                        for delay in (0.8, 1.8):
+                        for delay in (0.6, 1.4):
                             try:
                                 if raw_mp3.exists():
                                     raw_mp3.unlink()
@@ -281,24 +383,44 @@ async def synthesize_voiceover(job: JobRequest, script: ScriptPayload, config: A
                     _write_silence_wav(norm_wav, est_dur)
                     print(f"[TTS] fallback silence used for line_{line_counter:03d} ({est_dur:.1f}s)")
                 else:
-                    subprocess.run(
-                        [
-                            "ffmpeg",
-                            "-y",
-                            "-i",
-                            str(raw_mp3),
-                            "-af",
-                            "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=24000",
-                            "-ac",
-                            "1",
-                            "-c:a",
-                            "pcm_s16le",
-                            str(norm_wav),
-                        ],
-                        capture_output=True,
-                        text=True,
-                        check=True,
-                    )
+                    try:
+                        subprocess.run(
+                            [
+                                "ffmpeg",
+                                "-y",
+                                "-i",
+                                str(raw_mp3),
+                                "-af",
+                                "loudnorm=I=-16:TP=-1.5:LRA=11,aresample=24000",
+                                "-ac",
+                                "1",
+                                "-c:a",
+                                "pcm_s16le",
+                                str(norm_wav),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                        )
+                    except Exception:
+                        subprocess.run(
+                            [
+                                "ffmpeg",
+                                "-y",
+                                "-i",
+                                str(raw_mp3),
+                                "-ac",
+                                "1",
+                                "-ar",
+                                "24000",
+                                "-c:a",
+                                "pcm_s16le",
+                                str(norm_wav),
+                            ],
+                            capture_output=True,
+                            text=True,
+                            check=True,
+                        )
 
                 dur = _probe_duration_sec(norm_wav)
                 start_t = cursor_sec

@@ -62,6 +62,54 @@ def _escape_drawtext_path(p: Path) -> str:
     return s.replace("\\", "/").replace(":", "\\:").replace("'", "\\'")
 
 
+def _plan_segments(full_dur: float, chunk_sec: float, min_tail_sec: float = 60.0) -> list[tuple[float, float]]:
+    """Return (start_sec, duration_sec) segments; absorb any tail < min_tail_sec into the previous segment."""
+    if full_dur <= 120.0:
+        return [(0.0, full_dur)]
+
+    segments: list[tuple[float, float]] = []
+    start_s = 0.0
+    while start_s < full_dur:
+        remaining = full_dur - start_s
+        if remaining <= chunk_sec:
+            segments.append((start_s, remaining))
+            break
+        segments.append((start_s, chunk_sec))
+        start_s += chunk_sec
+
+    if len(segments) >= 2 and segments[-1][1] < min_tail_sec:
+        prev_start, prev_dur = segments[-2]
+        _, last_dur = segments[-1]
+        segments[-2] = (prev_start, prev_dur + last_dur)
+        segments.pop()
+
+    return segments
+
+
+def _concat_video_clips(clip_paths: list[Path], out_path: Path, cwd: Path) -> None:
+    list_file = cwd / f"{out_path.stem}_concat.txt"
+    list_file.write_text(
+        "\n".join(f"file '{p.resolve().as_posix()}'" for p in clip_paths),
+        encoding="utf-8",
+    )
+    _run_ffmpeg(
+        [
+            "ffmpeg",
+            "-y",
+            "-f",
+            "concat",
+            "-safe",
+            "0",
+            "-i",
+            str(list_file),
+            "-c",
+            "copy",
+            str(out_path),
+        ],
+        cwd=cwd,
+    )
+
+
 def render_videos(
     job: JobRequest,
     script: ScriptPayload,
@@ -235,29 +283,39 @@ def render_videos(
 
         full_dur = max(_probe_duration(full_video), 1.0)
 
-        if job.format == "long":
-            final_long = render_dir / f"{job.job_id}_long.mp4"
-            _run_ffmpeg(["ffmpeg", "-y", "-i", str(full_video), "-c", "copy", str(final_long)])
+        if job.format == "long" or full_dur <= 120.0:
+            out_name = f"{job.job_id}_long.mp4" if job.format == "long" else f"{job.job_id}_full.mp4"
+            final_single = render_dir / out_name
+            _run_ffmpeg(["ffmpeg", "-y", "-i", str(full_video), "-c", "copy", str(final_single)])
             return [
                 PartClip(
                     part_number=1,
                     label="Full Video",
-                    file_path=str(final_long),
+                    file_path=str(final_single),
                     duration_sec=full_dur,
                 )
             ]
 
-        # Short format: split into 45-60s parts with "Part X" label
+        # Short format (> 120s): split into parts; if last part < 60s, merge into previous part
         chunk_sec = float(max(45, min(60, job.part_seconds)))
-        num_parts = max(1, math.ceil(full_dur / chunk_sec))
+        segments = _plan_segments(full_dur, chunk_sec=chunk_sec, min_tail_sec=60.0)
+
+        if len(segments) == 1:
+            final_single = render_dir / f"{job.job_id}_full.mp4"
+            _run_ffmpeg(["ffmpeg", "-y", "-i", str(full_video), "-c", "copy", str(final_single)])
+            return [
+                PartClip(
+                    part_number=1,
+                    label="Full Video",
+                    file_path=str(final_single),
+                    duration_sec=full_dur,
+                )
+            ]
+
         parts: list[PartClip] = []
         font_opt = f":fontfile='{_escape_drawtext_path(font_path)}'" if font_path.exists() else ""
 
-        for p_idx in range(1, num_parts + 1):
-            start_s = (p_idx - 1) * chunk_sec
-            if start_s >= full_dur:
-                break
-            dur_s = min(chunk_sec, full_dur - start_s)
+        for p_idx, (start_s, dur_s) in enumerate(segments, start=1):
             label = f"Part {p_idx}"
             out_part = render_dir / f"{job.job_id}_part_{p_idx}.mp4"
 
@@ -266,32 +324,76 @@ def render_videos(
                 ":fontcolor=white:fontsize=46:box=1:boxcolor=black@0.65:boxborderw=12:x=(w-text_w)/2:y=90"
             )
 
-            _run_ffmpeg(
-                [
-                    "ffmpeg",
-                    "-y",
-                    "-ss",
-                    f"{start_s:.2f}",
-                    "-t",
-                    f"{dur_s:.2f}",
-                    "-i",
-                    str(full_video),
-                    "-vf",
-                    drawtext,
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "23",
-                    "-c:a",
-                    "aac",
-                    "-b:a",
-                    "160k",
-                    str(out_part),
-                ],
-                cwd=render_dir,
-            )
+            # For a merged last segment (> chunk_sec), encode two sub-chunks and concat cleanly
+            if dur_s > chunk_sec:
+                sub_paths: list[Path] = []
+                sub_start = start_s
+                sub_rem = dur_s
+                sub_i = 1
+                while sub_rem > 0.05:
+                    take = min(chunk_sec, sub_rem)
+                    sub_out = render_dir / f"{job.job_id}_part_{p_idx}_sub{sub_i}.mp4"
+                    _run_ffmpeg(
+                        [
+                            "ffmpeg",
+                            "-y",
+                            "-ss",
+                            f"{sub_start:.2f}",
+                            "-t",
+                            f"{take:.2f}",
+                            "-i",
+                            str(full_video),
+                            "-vf",
+                            drawtext,
+                            "-c:v",
+                            "libx264",
+                            "-preset",
+                            "veryfast",
+                            "-crf",
+                            "23",
+                            "-c:a",
+                            "aac",
+                            "-b:a",
+                            "160k",
+                            str(sub_out),
+                        ],
+                        cwd=render_dir,
+                    )
+                    sub_paths.append(sub_out)
+                    sub_start += take
+                    sub_rem -= take
+                    sub_i += 1
+                _concat_video_clips(sub_paths, out_part, cwd=render_dir)
+                for sp in sub_paths:
+                    shutil.rmtree(sp, ignore_errors=True) if sp.is_dir() else sp.unlink(missing_ok=True)
+            else:
+                _run_ffmpeg(
+                    [
+                        "ffmpeg",
+                        "-y",
+                        "-ss",
+                        f"{start_s:.2f}",
+                        "-t",
+                        f"{dur_s:.2f}",
+                        "-i",
+                        str(full_video),
+                        "-vf",
+                        drawtext,
+                        "-c:v",
+                        "libx264",
+                        "-preset",
+                        "veryfast",
+                        "-crf",
+                        "23",
+                        "-c:a",
+                        "aac",
+                        "-b:a",
+                        "160k",
+                        str(out_part),
+                    ],
+                    cwd=render_dir,
+                )
+
             actual_dur = _probe_duration(out_part)
             parts.append(
                 PartClip(
